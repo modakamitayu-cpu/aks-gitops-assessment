@@ -28,7 +28,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: app
-          image: amitayudevopsacr261203.azurecr.io/assessment-app@sha256:0bf9f0c4231be77675aebc790834b961c8b863c781a29e0bbc61863ca58e7c0b
+          image: amitayudevopsacr261203.azurecr.io/assessment-app@sha256:caef1e11944ba98d47feb028eb563e671c5d1ef82b89ca78bb26ee257d51134a
           ports:
             - name: http
               containerPort: 8080
