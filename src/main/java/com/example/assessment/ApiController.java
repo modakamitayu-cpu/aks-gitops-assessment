@@ -19,7 +19,7 @@ public class ApiController {
     }
     @GetMapping("/api/hello")
     public Map<String, String> hello() {
-        return Map.of("message", "Hello from AKS GitOps!", "release", "v1");
+        return Map.of("message", "Hello from AKS GitOps!", "release", "v2");
     }
     @GetMapping("/api/health")
     public ResponseEntity<Map<String, Object>> health() {
