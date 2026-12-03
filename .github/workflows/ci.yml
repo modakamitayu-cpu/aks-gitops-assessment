@@ -1,0 +1,87 @@
+name: Build, test, scan and publish
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: maven
+      - run: mvn -B verify
+  publish:
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    needs: test
+    runs-on: ubuntu-latest
+    concurrency:
+      group: assessment-main-publish
+      cancel-in-progress: false
+    permissions:
+      contents: write
+      id-token: write
+    env:
+      ACR_NAME: ${{ vars.ACR_NAME }}
+      ACR_SERVER: ${{ vars.ACR_SERVER }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build image
+        run: |
+          set -euo pipefail
+          : "${ACR_NAME:?Set ACR_NAME}"
+          : "${ACR_SERVER:?Set ACR_SERVER}"
+          IMAGE="$ACR_SERVER/assessment-app:${GITHUB_SHA}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          docker build -t "$IMAGE" .
+          echo "IMAGE=$IMAGE" >> "$GITHUB_ENV"
+      - name: Scan image (block fixable critical vulnerabilities)
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          image-ref: ${{ env.IMAGE }}
+          format: table
+          exit-code: '1'
+          severity: CRITICAL
+          ignore-unfixed: true
+      - name: Azure login (OIDC)
+        uses: azure/login@v2
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+      - name: Push and record immutable digest
+        run: |
+          set -euo pipefail
+          az acr login --name "$ACR_NAME"
+          docker push "$IMAGE" | tee /tmp/push.log
+          DIGEST=$(awk '/digest: sha256:/{print $3}' /tmp/push.log | tail -1)
+          [[ "$DIGEST" =~ ^sha256:[a-f0-9]{64}$ ]]
+          echo "PINNED_IMAGE=$ACR_SERVER/assessment-app@$DIGEST" >> "$GITHUB_ENV"
+      - name: Commit desired image to Git (Argo CD deploys)
+        run: |
+          set -euo pipefail
+          git fetch origin main
+          if [[ "$(git rev-parse origin/main)" != "$GITHUB_SHA" ]]; then
+            echo 'Main advanced; skipping stale promotion. Run workflow on current main if needed.'
+            exit 0
+          fi
+          python3 - <<'PYCODE'
+          from pathlib import Path
+          import os, re
+          p = Path('gitops/deployment.yaml')
+          text, n = re.subn(r'(?m)^(\s*image: )\S+$', lambda m: m[1] + os.environ['PINNED_IMAGE'], p.read_text())
+          assert n == 1, n
+          p.write_text(text)
+          PYCODE
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add gitops/deployment.yaml
+          if git diff --cached --quiet; then exit 0; fi
+          git commit -m "chore(gitops): deploy ${GITHUB_SHA:0:12}"
+          git push origin HEAD:main

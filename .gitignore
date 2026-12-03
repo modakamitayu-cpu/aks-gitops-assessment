@@ -1,0 +1,17 @@
+/target/
+.idea/
+.vscode/
+*.log
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.pfx
+*.kubeconfig
+.kube/
+.azure/
+*.tfstate*
+.terraform/
+crash.log
+.DS_Store

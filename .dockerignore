@@ -1,0 +1,11 @@
+.git
+.github
+target
+screenshots
+scripts
+gitops
+argocd
+*.log
+.env*
+README.md
+docs
