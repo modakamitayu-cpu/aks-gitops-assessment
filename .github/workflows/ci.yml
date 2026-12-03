@@ -1,87 +1,271 @@
+
 name: Build, test, scan and publish
+
 on:
   push:
     branches: [main]
   pull_request:
     branches: [main]
   workflow_dispatch:
+
 permissions:
   contents: read
+
 jobs:
+
+  # ==========================================
+  # STAGE 1: Maven Build and Test
+  # ==========================================
+
   test:
     runs-on: ubuntu-latest
+
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-java@v4
+      - name: Checkout source code
+        uses: actions/checkout@v4
+
+      - name: Setup Java 17
+        uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '17'
           cache: maven
-      - run: mvn -B verify
+
+      - name: Maven build and test
+        run: mvn -B clean verify
+
+  # ==========================================
+  # STAGE 2: Docker Build, Scan and Publish
+  # ==========================================
+
   publish:
     if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+
     needs: test
     runs-on: ubuntu-latest
+
     concurrency:
       group: assessment-main-publish
       cancel-in-progress: false
+
     permissions:
       contents: write
       id-token: write
+
     env:
       ACR_NAME: ${{ vars.ACR_NAME }}
       ACR_SERVER: ${{ vars.ACR_SERVER }}
+
     steps:
-      - uses: actions/checkout@v4
-      - name: Build image
+
+      # Checkout
+
+      - name: Checkout source code
+        uses: actions/checkout@v4
+
+      # Docker Build
+
+      - name: Build Docker image
         run: |
           set -euo pipefail
+
           : "${ACR_NAME:?Set ACR_NAME}"
           : "${ACR_SERVER:?Set ACR_SERVER}"
+
           IMAGE="$ACR_SERVER/assessment-app:${GITHUB_SHA}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
-          docker build -t "$IMAGE" .
+
+          docker build --pull -t "$IMAGE" .
+
+          docker image inspect "$IMAGE" > /dev/null
+
           echo "IMAGE=$IMAGE" >> "$GITHUB_ENV"
-      - name: Scan image (block fixable critical vulnerabilities)
-        uses: aquasecurity/trivy-action@v0.36.0
+
+          docker images
+
+      # ======================================
+      # STAGE 3: Trivy Vulnerability Scan
+      # ======================================
+
+      - name: Trivy vulnerability scan
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
+          scan-type: 'image'
           image-ref: ${{ env.IMAGE }}
-          format: table
-          exit-code: '1'
-          severity: CRITICAL
-          ignore-unfixed: true
+          format: 'json'
+          output: 'trivy-report.json'
+          scanners: 'vuln'
+          vuln-type: 'os,library'
+          severity: 'HIGH,CRITICAL'
+          ignore-unfixed: false
+          exit-code: '0'
+          timeout: '10m'
+        env:
+          TRIVY_DEBUG: 'true'
+
+      # Display report and enforce security gate
+
+      - name: Validate vulnerability security gate
+        run: |
+          set -euo pipefail
+
+          python3 - <<'PYCODE'
+          import json
+          import sys
+          from pathlib import Path
+
+          report = Path("trivy-report.json")
+
+          if not report.is_file():
+              sys.exit("ERROR: Trivy report not found")
+
+          data = json.loads(report.read_text())
+
+          if not isinstance(data.get("Results"), list):
+              sys.exit("ERROR: Invalid Trivy scan report")
+
+          high = 0
+          critical = 0
+          blocking = []
+
+          print("=" * 80)
+          print("TRIVY VULNERABILITY REPORT")
+          print("=" * 80)
+
+          for result in data["Results"]:
+              for vuln in result.get("Vulnerabilities") or []:
+
+                  severity = vuln.get("Severity", "")
+                  cve = vuln.get("VulnerabilityID", "UNKNOWN")
+                  package = vuln.get("PkgName", "UNKNOWN")
+                  installed = vuln.get("InstalledVersion", "UNKNOWN")
+                  fixed = (vuln.get("FixedVersion") or "").strip()
+
+                  if severity == "HIGH":
+                      high += 1
+
+                  if severity == "CRITICAL":
+                      critical += 1
+
+                  print(
+                      f"{severity} | {cve} | {package} | "
+                      f"Installed: {installed} | "
+                      f"Fixed: {fixed or 'Not available'}"
+                  )
+
+                  if severity == "CRITICAL" and fixed:
+                      blocking.append(vuln)
+
+          print("=" * 80)
+          print(f"HIGH vulnerabilities: {high}")
+          print(f"CRITICAL vulnerabilities: {critical}")
+          print(f"Fixable CRITICAL vulnerabilities: {len(blocking)}")
+          print("=" * 80)
+
+          if blocking:
+              print("SECURITY GATE FAILED")
+              print("Fix the following vulnerabilities:")
+
+              for vuln in blocking:
+                  print(
+                      vuln["VulnerabilityID"],
+                      vuln["PkgName"],
+                      vuln["FixedVersion"]
+                  )
+
+              sys.exit(1)
+
+          print("SECURITY GATE PASSED")
+          PYCODE
+
+      # Save report even if security gate fails
+
+      - name: Upload Trivy report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: trivy-vulnerability-report
+          path: trivy-report.json
+          retention-days: 7
+          if-no-files-found: warn
+
+      # ======================================
+      # STAGE 4: Azure Authentication
+      # ======================================
+
       - name: Azure login (OIDC)
         uses: azure/login@v2
         with:
           client-id: ${{ vars.AZURE_CLIENT_ID }}
           tenant-id: ${{ vars.AZURE_TENANT_ID }}
           subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
-      - name: Push and record immutable digest
+
+      # ======================================
+      # STAGE 5: Push Docker Image to ACR
+      # ======================================
+
+      - name: Push image and record immutable digest
         run: |
           set -euo pipefail
+
           az acr login --name "$ACR_NAME"
+
           docker push "$IMAGE" | tee /tmp/push.log
+
           DIGEST=$(awk '/digest: sha256:/{print $3}' /tmp/push.log | tail -1)
+
           [[ "$DIGEST" =~ ^sha256:[a-f0-9]{64}$ ]]
-          echo "PINNED_IMAGE=$ACR_SERVER/assessment-app@$DIGEST" >> "$GITHUB_ENV"
+
+          PINNED_IMAGE="$ACR_SERVER/assessment-app@$DIGEST"
+
+          echo "PINNED_IMAGE=$PINNED_IMAGE" >> "$GITHUB_ENV"
+
+          echo "Successfully pushed: $PINNED_IMAGE"
+
+      # ======================================
+      # STAGE 6: Update GitOps Manifest
+      # ======================================
+
       - name: Commit desired image to Git (Argo CD deploys)
         run: |
           set -euo pipefail
+
           git fetch origin main
+
           if [[ "$(git rev-parse origin/main)" != "$GITHUB_SHA" ]]; then
-            echo 'Main advanced; skipping stale promotion. Run workflow on current main if needed.'
+            echo "Main advanced; skipping stale promotion."
             exit 0
           fi
+
           python3 - <<'PYCODE'
           from pathlib import Path
-          import os, re
-          p = Path('gitops/deployment.yaml')
-          text, n = re.subn(r'(?m)^(\s*image: )\S+$', lambda m: m[1] + os.environ['PINNED_IMAGE'], p.read_text())
-          assert n == 1, n
+          import os
+          import re
+
+          p = Path("gitops/deployment.yaml")
+
+          text, n = re.subn(
+              r"(?m)^(\s*image: )\S+$",
+              lambda m: m[1] + os.environ["PINNED_IMAGE"],
+              p.read_text()
+          )
+
+          assert n == 1, f"Expected one image reference, found {n}"
+
           p.write_text(text)
           PYCODE
+
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+
           git add gitops/deployment.yaml
-          if git diff --cached --quiet; then exit 0; fi
+
+          if git diff --cached --quiet; then
+            echo "No GitOps changes required"
+            exit 0
+          fi
+
           git commit -m "chore(gitops): deploy ${GITHUB_SHA:0:12}"
+
           git push origin HEAD:main
+
+          echo "GitOps manifest updated successfully"
